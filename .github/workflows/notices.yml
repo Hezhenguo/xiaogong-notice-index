@@ -1,0 +1,38 @@
+name: Public notice index
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 * * * *'
+  push:
+    branches: [main]
+    paths: ['collect.py', '.github/workflows/notices.yml']
+
+permissions:
+  contents: write
+concurrency:
+  group: notice-index
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: github.repository == 'Hezhenguo/xiaogong-notice-index' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Fetch collector and previous public snapshot
+        run: git clone --depth 1 --branch main "https://github.com/$GITHUB_REPOSITORY.git" notices
+      - name: Read and validate official listings
+        working-directory: notices
+        run: python3 -B collect.py
+      - name: Publish only index.json
+        working-directory: notices
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- index.json
+          git commit -m 'Update verified notice index' -- index.json
+          gh auth setup-git
+          git push origin HEAD:main
