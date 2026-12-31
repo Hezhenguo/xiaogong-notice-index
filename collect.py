@@ -1,6 +1,10 @@
 """Read the three public HLJ notice indexes. Do not fetch articles or attachments."""
 import json
 import re
+import os
+import time
+from http.client import RemoteDisconnected, IncompleteRead
+from urllib.error import HTTPError, URLError
 from datetime import date, datetime, timezone, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
@@ -56,15 +60,38 @@ class Index(HTMLParser):
         self.rows.append([label, date.fromisoformat(match[0]).isoformat(), int(number[1])])
 
 
+def read_channel(opener, channel):
+    """Retry a transient connection failure once; never bypass access controls."""
+    req = Request(BASE + channel, headers={
+        "User-Agent": "XiaogongNoticeIndex/1.0",
+        "Cache-Control": "no-cache",
+    })
+    for attempt in (1, 2):
+        try:
+            print("Fetching channel", channel, "attempt", attempt, flush=True)
+            with opener.open(req, timeout=16) as response:
+                data = response.read(4000001)
+                if response.status != 200 or len(data) > 4000000:
+                    raise ValueError("Invalid response")
+                return data
+        except HTTPError as exc:
+            # Permission/rate-limit responses must not be retried.
+            retry = exc.code in (502, 503, 504) and not exc.headers.get("Retry-After")
+            print("Channel", channel, "HTTP error", exc.code, flush=True)
+            if attempt == 2 or not retry:
+                raise
+        except (RemoteDisconnected, IncompleteRead, TimeoutError, ConnectionError, URLError) as exc:
+            print("Channel", channel, "connection error:", type(exc).__name__, str(exc), flush=True)
+            if attempt == 2:
+                raise
+        time.sleep(3)
+
+
 def collect():
     opener = build_opener(DirectOnly)
     result = {"checked": {}, "pages": {}}
     for channel, minimum in MIN_ROWS.items():
-        req = Request(BASE + channel, headers={"User-Agent": "XiaogongNoticeIndex/1.0", "Cache-Control":"no-cache"})
-        with opener.open(req, timeout=16) as response:
-            data = response.read(4000001)
-            if response.status != 200 or len(data)>4000000:
-                raise ValueError("Invalid response")
+        data = read_channel(opener, channel)
         try:
             html = data.decode("utf-8-sig")
         except UnicodeDecodeError:
@@ -85,15 +112,27 @@ def collect():
     return result
 
 
-if __name__ == "__main__":
+def validate_previous(result, old):
+    for channel, rows in result["pages"].items():
+        before = old["pages"][channel]
+        if max(r[1] for r in rows) < max(r[1] for r in before):
+            raise ValueError(f"Channel {channel}: stale response")
+        # A new calendar year is not evidence that a much smaller list is complete.
+        # Keep the verified snapshot until a genuine rollover can be reviewed.
+        if len(rows) < len(before):
+            raise ValueError(f"Channel {channel}: list contracted from {len(before)} to {len(rows)}; review before publishing")
+
+
+def refresh(path):
     result = collect()
-    path = Path("index.json")
+    path = Path(path)
     if path.exists():
         old = json.loads(path.read_text(encoding="utf-8"))
-        for channel, rows in result["pages"].items():
-            before = old["pages"][channel]
-            if max(r[1] for r in rows) < max(r[1] for r in before):
-                raise ValueError("Stale response")
-            if max(r[1][:4] for r in rows) == max(r[1][:4] for r in before) and len(rows)<len(before):
-                raise ValueError("Truncated list")
-    path.write_text(json.dumps(result,ensure_ascii=False,indent=1)+"\n", encoding="utf-8")
+        validate_previous(result, old)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(result, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+if __name__ == "__main__":
+    refresh(Path("index.json"))
